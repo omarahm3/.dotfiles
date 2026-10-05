@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""agent-dash-test: acceptance checks for agent-dash (stdlib unittest).
+
+Run:  python3 scripts/.local/bin/agent-dash-test
+Exit 0 = all checks pass. Never kills anything except the sleep process
+it spawns itself. Never writes to any .db.
+"""
+
+import ast
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GENERATOR = os.path.abspath(os.path.join(HERE, "agent-dash"))
+
+
+def script_home():
+    """Real account home, immune to a polluted $HOME (same logic as the tool)."""
+    import pwd
+
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return os.environ.get("HOME") or "/root"
+
+
+REAL_HOME = script_home()
+OUTPUT = os.path.join(REAL_HOME, ".visual-explainer", "projects", "misc",
+                     "agent-dash.html")
+KANBAN = os.path.join(REAL_HOME, ".hermes", "kanban.db")
+
+
+def run_generator(out=None, env=None):
+    """Run the generator once, honoring AGENT_DASH_OUT."""
+    environ = dict(os.environ)
+    if env:
+        environ.update(env)
+    if out is not None:
+        environ["AGENT_DASH_OUT"] = out
+    return subprocess.run(
+        [sys.executable, GENERATOR], capture_output=True, text=True,
+        env=environ, timeout=180,
+    )
+
+
+def db_fingerprints(paths):
+    """(mtime_ns, size) for exactly the paths handed in (.db and -wal)."""
+    snaps = []
+    for f in paths:
+        if os.path.exists(f):
+            st = os.stat(f)
+            snaps.append((f, st.st_mtime_ns, st.st_size))
+    return snaps
+
+
+class Check1RunsAndExits0(unittest.TestCase):
+    def test_writes_file_and_exits_zero(self):
+        self.assertTrue(os.path.exists(GENERATOR), "agent-dash missing")
+        out = tempfile.mktemp(suffix=".html")
+        try:
+            proc = run_generator(out=out)
+            self.assertEqual(proc.returncode, 0,
+                             "non-zero exit: %s" % proc.stderr[-500:])
+            self.assertTrue(os.path.exists(out) and os.path.getsize(out) > 0,
+                            "output file missing or empty")
+            with open(out, encoding="utf-8") as fh:
+                doc = fh.read()
+            self.assertIn("<!DOCTYPE html>", doc)
+            self.assertIn('http-equiv="refresh" content="60"', doc)
+            self.assertIn("needs", doc)
+        finally:
+            if os.path.exists(out):
+                os.unlink(out)
+
+
+class Check2BoardCountMatchesDb(unittest.TestCase):
+    def test_board_count_equals_sqlite_query(self):
+        out = tempfile.mktemp(suffix=".html")
+        try:
+            proc = run_generator(out=out)
+            self.assertEqual(proc.returncode, 0)
+            with open(out, encoding="utf-8") as fh:
+                doc = fh.read()
+            conn = sqlite3.connect("file:" + KANBAN + "?mode=ro", uri=True)
+            try:
+                expected = conn.execute(
+                    "select count(*) from tasks "
+                    "where status in ('running','blocked','todo')"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+            marker = '<h2>Board<span class="n">'
+            self.assertIn(marker, doc, "board heading not found")
+            shown = int(doc.split(marker, 1)[1].split("</span>", 1)[0])
+            self.assertEqual(shown, expected,
+                             "board count %d != sqlite %d" % (shown, expected))
+        finally:
+            if os.path.exists(out):
+                os.unlink(out)
+
+
+class Check3OrphanAgentLabelled(unittest.TestCase):
+    def test_deleted_cwd_sleep_is_orphan(self):
+        tmp = tempfile.mkdtemp(prefix="dash-orphan-")
+        # argv must match an agent name (hermes) or the walker ignores it;
+        # the process itself is still literally "sleep 300".
+        sleep = subprocess.Popen(
+            ["bash", "-c", 'exec -a hermes sleep 300'], cwd=tmp)
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                try:
+                    if os.readlink("/proc/%d/cwd" % sleep.pid) == tmp:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            shutil.rmtree(tmp)  # cwd now gone -> orphan
+            out = tempfile.mktemp(suffix=".html")
+            try:
+                proc = run_generator(out=out)
+                self.assertEqual(proc.returncode, 0)
+                with open(out, encoding="utf-8") as fh:
+                    doc = fh.read()
+                needle = 'pid ' + str(sleep.pid)
+                self.assertIn(needle, doc,
+                              "spawned sleep pid %d not on the page" % sleep.pid)
+                idx = doc.find(needle)
+                window = doc[max(0, idx - 400):idx + 400]
+                self.assertIn(">orphan<", window,
+                              "sleep pid not labelled orphan near its row")
+            finally:
+                if os.path.exists(out):
+                    os.unlink(out)
+        finally:
+            if sleep.poll() is None:
+                sleep.terminate()
+                try:
+                    sleep.wait(5)
+                except subprocess.TimeoutExpired:
+                    sleep.kill()
+
+
+class Check4DatabasesUnchanged(unittest.TestCase):
+    def test_read_only_proof(self):
+        dbs = [os.path.join(REAL_HOME, ".hermes", "kanban.db"),
+               os.path.join(REAL_HOME, ".hermes", "state.db")]
+        import glob as _glob
+
+        dbs += _glob.glob(os.path.join(REAL_HOME, ".hermes", "profiles",
+                                       "*", "state.db"))
+
+        # a) Causal: every .db open in the process carries O_RDONLY.
+        #    (strace -f -e openat; flag bit 0 = O_WRONLY, 1 = O_RDWR.)
+        out = tempfile.mktemp(suffix=".html")
+        try:
+            environ = dict(os.environ)
+            environ["AGENT_DASH_OUT"] = out
+            traced = subprocess.run(
+                ["strace", "-f", "-e", "trace=openat", "-o", out + ".trace",
+                 sys.executable, GENERATOR],
+                capture_output=True, text=True, env=environ, timeout=300,
+            )
+            self.assertEqual(traced.returncode, 0, traced.stderr[-300:])
+            with open(out + ".trace", encoding="utf-8", errors="replace") as fh:
+                trace = fh.read()
+            db_opens = [
+                line for line in trace.splitlines()
+                if "openat(" in line
+                and ('".db"' in line or ".db\"" in line
+                     or ".db-wal" in line or ".db-shm" in line)
+                and ("hermes" in line or "kanban" in line)
+            ]
+            self.assertTrue(db_opens, "no .db opens captured in strace")
+            for line in db_opens:
+                flag_part = line.split("openat(", 1)[1].split(",", 2)[1]
+                flags = flag_part.strip()
+                # flags as written by strace: a bare number or O_RDONLY|...
+                if flags.isdigit():
+                    self.assertEqual(int(flags) & 3, 0,
+                                     "non read-only open: %s" % line.strip())
+                else:
+                    self.assertNotIn("O_WRONLY", flags, line)
+                    self.assertNotIn("O_RDWR", flags, line)
+                    self.assertNotIn("O_CREAT", flags, line)
+            # b) WAL untouched: no write/truncate/rename syscall on any db file
+            bad_writes = [
+                line for line in trace.splitlines()
+                if ("write(" in line or "ftruncate(" in line
+                    or "rename(" in line or "unlink(" in line)
+                and ".db" in line
+            ]
+            self.assertEqual(bad_writes, [],
+                             "write to a db file: %s" % bad_writes[:3])
+        finally:
+            for f in (out, out + ".trace"):
+                if os.path.exists(f):
+                    os.unlink(f)
+
+        # c) Card check: mtime+size of every .db and -wal the tool reads
+        #    must not change. (-shm is excluded: it is WAL shared-memory
+        #    bookkeeping that other live hermes sessions rewrite; the
+        #    strace proof above is what attributes writes causally.)
+        watched = []
+        for d in dbs:
+            for suffix in ("", "-wal"):
+                if os.path.exists(d + suffix):
+                    watched.append(d + suffix)
+        snaps = db_fingerprints(watched)
+        out2 = tempfile.mktemp(suffix=".html")
+        try:
+            proc = run_generator(out=out2)
+            self.assertEqual(proc.returncode, 0)
+        finally:
+            if os.path.exists(out2):
+                os.unlink(out2)
+        after = db_fingerprints(watched)
+        drift = [(b, a) for b, a in zip(snaps, after) if b != a]
+        if drift:
+            self.fail("DB files changed: %s"
+                      % [(b[0], b[1:], a[1:]) for b, a in drift][:4])
+
+
+class Check5DiscordEscaping(unittest.TestCase):
+    def test_script_tag_in_discord_message_is_escaped(self):
+        with open(GENERATOR, encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("def discord_groups", src)
+        self.assertIn("html.escape", src, "esc() must use html.escape")
+
+        # Monkeypatched source: two fake discord sessions whose message
+        # fields carry injection payloads — one in last_activity_description
+        # (the rendered message), one in title (rendered when the
+        # description is NULL), so both fields pass through the real
+        # render path.
+        payload_desc = ('<script>alert(1)</script> and '
+                        '<img src=x onerror=alert(2)> & "quoted"')
+        payload_title = '<script>alert(3)</script> styled by <b>attacker</b>'
+        chat_a, chat_b = "111111111111111111", "222222222222222222"
+        fake_rows = [
+            [chat_a, None, "benign title", time.time(),
+             payload_desc, "glm-4.7", None, time.time()],
+            [chat_b, None, payload_title, time.time(),
+             None, "glm-4.7", None, time.time()],
+        ]
+
+        import importlib.util
+
+        spec = importlib.util.spec_from_loader(
+            "agent_dash_under_test", loader=None)
+        mod = importlib.util.module_from_spec(spec)
+        # load the generator without running __main__
+        code = compile(src, GENERATOR, "exec")
+        ns = {"__name__": "agent_dash_under_test", "__file__": GENERATOR}
+        exec(code, ns)  # noqa: S102 - loading the module under test
+
+        def fake_query_db(path, sql, params=()):
+            if "from sessions" in sql:
+                return fake_rows
+            return []
+
+        ns["query_db"] = fake_query_db
+        with tempfile.TemporaryDirectory() as tmp:
+            # also isolate live-agent & PR sources for determinism
+            ns["live_agents"] = lambda: []
+            ns["fetch_prs"] = lambda: ([], None)
+            ns["board_cards"] = lambda: []
+            ns["channel_map"] = lambda: {}
+            out = os.path.join(tmp, "dash.html")
+            ns["OUTPUT_PATH"] = out
+            rc = ns["main"]([])
+            self.assertEqual(rc, 0)
+            with open(out, encoding="utf-8") as fh:
+                doc = fh.read()
+            for raw in ("<script>alert(1)</script>", "<script>alert(3)</script>",
+                         "<img src=x", "onerror=alert(2)>", "<b>attacker</b>"):
+                self.assertNotIn(raw, doc, "unescaped Discord payload: " + raw)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", doc)
+            self.assertIn("&lt;script&gt;alert(3)&lt;/script&gt;", doc)
+            self.assertIn("&lt;img src=x onerror=alert(2)&gt;", doc)
+            self.assertIn("&amp; &quot;quoted&quot;", doc)
+            self.assertIn("&lt;b&gt;attacker&lt;/b&gt;", doc)
+
+
+class Check6GhFailureStillRenders(unittest.TestCase):
+    def test_gh_missing_from_path_shows_error_not_crash(self):
+        out = tempfile.mktemp(suffix=".html")
+        try:
+            proc = run_generator(out=out, env={"PATH": "/nonexistent"})
+            self.assertEqual(proc.returncode, 0,
+                             "generator crashed without gh: %s"
+                             % proc.stderr[-500:])
+            self.assertTrue(os.path.exists(out))
+            with open(out, encoding="utf-8") as fh:
+                doc = fh.read()
+            self.assertIn("PR list unavailable", doc)
+            self.assertIn("gh", doc)
+            # page structure survived: all five sections present
+            for section in ('id="agents"', 'id="board"', 'id="discord"'):
+                self.assertIn(section, doc)
+        finally:
+            if os.path.exists(out):
+                os.unlink(out)
+
+
+class Check7NoElementWiderThan390(unittest.TestCase):
+    def test_no_fixed_width_over_390_in_css(self):
+        out = tempfile.mktemp(suffix=".html")
+        try:
+            proc = run_generator(out=out)
+            self.assertEqual(proc.returncode, 0)
+            with open(out, encoding="utf-8") as fh:
+                doc = fh.read()
+        finally:
+            if os.path.exists(out):
+                os.unlink(out)
+        # a) mechanical: no fixed width/min-width above 390px in the CSS.
+        #    max-width is a cap and cannot force overflow, so it is exempt;
+        #    the rendered check below is the real proof.
+        css = doc.split("<style>", 1)[1].split("</style>", 1)[0]
+        for chunk in css.split(";"):
+            chunk = chunk.strip()
+            if ":" not in chunk:
+                continue
+            prop, value = chunk.split(":", 1)
+            prop = prop.strip().lower()
+            if prop not in ("width", "min-width"):
+                continue
+            for token in value.strip().lower().replace("(", " ").split():
+                if token.endswith("px") and token[:-2].isdigit():
+                    self.assertLessEqual(
+                        int(token[:-2]), 390,
+                        "fixed %s > 390px: %s" % (prop, chunk))
+        # b) rendered: headless chromium measures every element at 390px
+        node = shutil.which("node")
+        self.assertNotEqual(node, None, "node not available for render check")
+        chrome = os.path.join(REAL_HOME, ".cache", "ms-playwright",
+                              "chromium-1208", "chrome-linux64", "chrome")
+        self.assertTrue(os.path.exists(chrome),
+                        "headless chromium not found at %s" % chrome)
+        script = r"""
+const pw = require("playwright");
+(async () => {
+  const browser = await pw.chromium.launch({headless: true, executablePath: process.env.CHROME_PATH});
+  if (!browser) { console.error("no chromium"); process.exit(2); }
+  const page = await browser.newPage({viewport: {width: 390, height: 844}});
+  await page.goto("file://" + process.env.DASH_HTML, {waitUntil: "load"});
+  const bad = await page.evaluate(() => {
+    const out = [];
+    for (const el of document.querySelectorAll("*")) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 390.5 || r.right > 390.5) out.push(el.tagName + ":" + (el.textContent||"").slice(0,40));
+    }
+    return {scrollWidth: document.documentElement.scrollWidth, out};
+  });
+  console.log(JSON.stringify(bad));
+  await browser.close();
+})().catch(e => { console.error(e.message); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            js = os.path.join(tmp, "check.js")
+            with open(js, "w", encoding="utf-8") as fh:
+                fh.write(script)
+            out2 = tempfile.mktemp(suffix=".html")
+            try:
+                proc = run_generator(out=out2)
+                self.assertEqual(proc.returncode, 0)
+                env = dict(os.environ)
+                env["NODE_PATH"] = "/home/mrg/n/lib/node_modules"
+                env["CHROME_PATH"] = chrome
+                env["DASH_HTML"] = out2
+                r = subprocess.run([node, js], capture_output=True, text=True,
+                                   env=env, timeout=120)
+                self.assertIn("scrollWidth", r.stdout,
+                              "render check produced no JSON: %s"
+                              % r.stderr[-300:])
+                import json
+
+                payload = json.loads(r.stdout.strip().splitlines()[-1])
+                self.assertEqual(payload["scrollWidth"], 390,
+                                 "document scrolls horizontally: %s"
+                                 % payload)
+                self.assertEqual(payload["out"], [],
+                                 "elements wider than 390: %s" % payload["out"])
+            finally:
+                if os.path.exists(out2):
+                    os.unlink(out2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

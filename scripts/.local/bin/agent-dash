@@ -1,0 +1,732 @@
+#!/usr/bin/env python3
+"""agent-dash: one static HTML page that shows what every agent is doing.
+
+Read-only. Never kills, never posts, never schedules. Writes
+~/.visual-explainer/projects/misc/agent-dash.html once and exits.
+
+Python 3 stdlib only.
+"""
+
+import glob
+import html
+import json
+import os
+import pwd
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+
+def real_home():
+    """The account's home dir, independent of a polluted $HOME env."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return os.environ.get("HOME") or "/root"
+
+
+HOME = real_home()
+KANBAN_DB = os.path.join(HOME, ".hermes", "kanban.db")
+STATE_DBS = [os.path.join(HOME, ".hermes", "state.db")] + sorted(
+    glob.glob(os.path.join(HOME, ".hermes", "profiles", "*", "state.db"))
+)
+CHANNEL_DIRECTORY = os.path.join(HOME, ".hermes", "channel_directory.json")
+OUTPUT_PATH = os.path.join(
+    HOME, ".visual-explainer", "projects", "misc", "agent-dash.html"
+)
+
+ACTIVE_STATUSES = ("running", "blocked", "todo")
+
+# Profile names map to people.
+PROFILE_PEOPLE = {
+    "implementer": "Vale",
+    "reviewer": "Juno",
+    "integrator": "Atlas",
+}
+DEFAULT_PERSON = "Hermes"
+
+WORKTREE_PREFIXES = (
+    os.path.join(HOME, ".herdr", "worktrees") + os.sep,
+    os.path.join(HOME, ".hermes", "kanban", "workspaces") + os.sep,
+)
+STUCK_AFTER_SECONDS = 15 * 60
+AGENT_PROCESS_NAMES = ("opencode", "codex", "claude", "hermes")
+
+PR_REPO = "omarahm3/tanda"
+PR_CMD = [
+    "gh", "pr", "list", "--repo", PR_REPO, "--state", "open",
+    "--json", "number,title,headRefName,isDraft,url,statusCheckRollup",
+]
+
+
+# ---------------------------------------------------------------- utilities
+
+_BOOT_TIME = None
+
+
+def boot_time():
+    """Host boot time (float unix seconds), from /proc/uptime."""
+    global _BOOT_TIME
+    if _BOOT_TIME is None:
+        try:
+            with open("/proc/uptime", encoding="utf-8") as fh:
+                up = float(fh.read().split()[0])
+            _BOOT_TIME = time.time() - up
+        except (OSError, ValueError, IndexError):
+            _BOOT_TIME = time.time()
+    return _BOOT_TIME
+
+
+def rel_time(seconds, now=None):
+    """Relative timestamp like "4m ago"."""
+    if seconds is None:
+        return "—"
+    now = time.time() if now is None else now
+    age = max(0, int(now - float(seconds)))  # clock skew clamps to 0s
+    if age < 60:
+        return "%ds ago" % age
+    if age < 3600:
+        return "%dm ago" % (age // 60)
+    if age < 86400:
+        return "%dh ago" % (age // 3600)
+    if age < 86400 * 30:
+        return "%dd ago" % (age // 86400)
+    if age < 86400 * 365:
+        return "%dmo ago" % max(1, age // (86400 * 30))
+    return "%dy ago" % max(1, age // (86400 * 365))
+
+
+def esc(value):
+    """html.escape everything that comes from a DB, Discord, or a process."""
+    return html.escape(str(value), quote=True)
+
+
+def ro_connect(path):
+    """Open a sqlite DB strictly read-only, per the card."""
+    return sqlite3.connect("file:" + path + "?mode=ro", uri=True)
+
+
+def query_db(path, sql, params=()):
+    """Run one read-only query; a missing/unreadable DB is an empty list."""
+    try:
+        conn = ro_connect(path)
+    except sqlite3.Error:
+        return []
+    try:
+        cur = conn.execute(sql, params)
+        rows = cur.fetchall()
+        cur.close()
+        return rows
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
+# -------------------------------------------------------------------- board
+
+def person_for(assignee):
+    return PROFILE_PEOPLE.get(assignee or "", DEFAULT_PERSON)
+
+
+def board_cards():
+    """Cards in running/blocked/todo: title, assignee, status, comment age."""
+    cards = []
+    for row in query_db(
+        KANBAN_DB,
+        "select id, title, assignee, status, created_at from tasks "
+        "where status in ('running','blocked','todo')",
+    ):
+        task_id, title, assignee, status, created_at = row
+        last_comment = query_db(
+            KANBAN_DB,
+            "select max(created_at) from task_comments where task_id = ?",
+            (task_id,),
+        )
+        last_comment_at = last_comment[0][0] if last_comment and last_comment[0][0] is not None else None
+        cards.append({
+            "id": task_id,
+            "title": title,
+            "assignee": assignee,
+            "person": person_for(assignee),
+            "status": status,
+            "created_at": created_at,
+            "last_comment_at": last_comment_at,
+        })
+    cards.sort(key=lambda c: (
+        ACTIVE_STATUSES.index(c["status"]),
+        -(c["last_comment_at"] or c["created_at"] or 0),
+    ))
+    return cards
+
+
+# ----------------------------------------------------------------- discord
+
+def channel_map():
+    """chat_id -> (name, type) from channel_directory.json."""
+    mapping = {}
+    try:
+        with open(CHANNEL_DIRECTORY, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return mapping
+    for entry in data.get("platforms", {}).get("discord", []) or []:
+        cid = str(entry.get("id", "")).strip()
+        name = str(entry.get("name", "")).strip()
+        if cid and name:
+            mapping[cid] = (name, str(entry.get("type", "")).strip())
+    return mapping
+
+
+def discord_groups():
+    """Discord sessions from every state.db, grouped by chat_id/thread_id."""
+    groups = {}
+    for db in STATE_DBS:
+        for row in query_db(
+            db,
+            "select chat_id, thread_id, title, last_activity_at, "
+            "last_activity_description, model, ended_at, started_at "
+            "from sessions where source = 'discord'",
+        ):
+            chat_id, thread_id, title, last_act, last_desc, model, ended, started = row
+            if not chat_id:
+                continue
+            key = "%s:%s" % (chat_id, thread_id or "")
+            g = groups.setdefault(key, {
+                "chat_id": str(chat_id),
+                "thread_id": str(thread_id) if thread_id else None,
+                "sessions": [],
+            })
+            g["sessions"].append({
+                "title": title,
+                "last_activity_at": last_act,
+                "last_activity_description": last_desc,
+                "model": model,
+                "ended_at": ended,
+                "started_at": started,
+            })
+    return list(groups.values())
+
+
+# ------------------------------------------------------------- live agents
+
+def process_argv(pid):
+    """Read /proc/<pid>/cmdline as a list of args; [] if gone."""
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return []
+    return [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def process_start_time(pid):
+    """Process start time (unix float) from field 22 of /proc/<pid>/stat."""
+    try:
+        with open("/proc/%d/stat" % pid, encoding="utf-8", errors="replace") as fh:
+            stat = fh.read()
+        rest = stat[stat.rfind(")") + 2:].split()
+        return boot_time() + float(rest[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def is_agent_process(argv):
+    """An agent is a process whose argv matches opencode/codex/claude/hermes."""
+    return any(re.search(r"(^|[\\/._-])%s($|[\\/._-])" % re.escape(name), arg)
+               for name in AGENT_PROCESS_NAMES for arg in argv)
+
+
+def tree_max_mtime(root):
+    """Newest mtime under root, skipping .git and node_modules. 0 if gone."""
+    latest = 0.0
+    skip = {".git", "node_modules"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip]
+        for name in filenames:
+            try:
+                mtime = os.stat(os.path.join(dirpath, name)).st_mtime
+            except OSError:
+                continue
+            if mtime > latest:
+                latest = mtime
+    return latest
+
+
+def live_agents():
+    """Walk /proc and classify every agent process: alive / stuck / orphan."""
+    agents = []
+    me = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid == me:
+            continue
+        argv = process_argv(pid)
+        if not argv or not is_agent_process(argv):
+            continue
+        try:
+            cwd = os.readlink("/proc/%d/cwd" % pid)
+        except OSError:
+            cwd = "(unreadable)"
+        started = process_start_time(pid)
+        agents.append(classify_agent(pid, argv, cwd, started))
+    agents.sort(key=lambda a: (CLASS_ORDER[a["class"]], a["started_at"] or 0))
+    return agents
+
+
+CLASS_ORDER = {"orphan": 0, "stuck": 1, "alive": 2}
+CLASS_LABELS = {"orphan": "orphan", "stuck": "stuck", "alive": "alive"}
+
+
+def classify_agent(pid, argv, cwd, started_at):
+    """orphan: cwd deleted or gone. stuck: worktree quiet 15m. else alive."""
+    if cwd.endswith(" (deleted)") or not os.path.isdir(cwd):
+        cls = "orphan"
+    elif is_under_worktree(cwd) and tree_max_mtime(cwd) < time.time() - STUCK_AFTER_SECONDS:
+        cls = "stuck"
+    else:
+        cls = "alive"
+    return {
+        "pid": pid,
+        "cmd": (argv[0] or "").split("/")[-1],
+        "cwd": cwd,
+        "started_at": started_at,
+        "class": cls,
+        "label": CLASS_LABELS[cls],
+    }
+
+
+def is_under_worktree(path):
+    return any(path.startswith(pfx) for pfx in WORKTREE_PREFIXES)
+
+
+# -------------------------------------------------------------------- PRs
+
+def fetch_prs():
+    """gh pr list; (prs, None) on success, (None, error) on failure."""
+    try:
+        proc = subprocess.run(
+            PR_CMD, capture_output=True, text=True, timeout=30
+        )
+    except FileNotFoundError:
+        return None, "gh: command not found (not in PATH)"
+    except subprocess.TimeoutExpired:
+        return None, "gh: timed out after 30s"
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or "gh exited %d" % proc.returncode
+        return None, err
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError:
+        return None, "gh: output was not valid JSON"
+    prs = []
+    for pr in payload if isinstance(payload, list) else []:
+        checks = summarize_checks(pr.get("statusCheckRollup"))
+        prs.append({
+            "number": pr.get("number"),
+            "title": pr.get("title") or "",
+            "branch": pr.get("headRefName") or "",
+            "draft": bool(pr.get("isDraft")),
+            "url": pr.get("url") or "",
+            "checks": checks,
+            "green": checks["green"],
+        })
+    return prs, None
+
+
+def summarize_checks(rollup):
+    """(green, summary) from a gh statusCheckRollup; None rollup = unknown."""
+    if rollup is None:
+        return {"green": None, "summary": "checks: unknown"}
+    if not rollup:
+        return {"green": True, "summary": "checks: none"}
+    states = []
+    green = True
+    seen = set()
+    for chk in rollup:
+        state = str(chk.get("status") or chk.get("conclusion") or "UNKNOWN")
+        if state.upper() in ("SUCCESS", "PASS", "PASSED"):
+            word = "pass"
+        elif state.upper() in ("FAILURE", "FAILED", "ERROR", "CANCELLED", "TIMED_OUT"):
+            word = "fail"
+            green = False
+        elif state.upper() in ("PENDING", "IN_PROGRESS", "QUEUED", "WAITING"):
+            word = "running"
+        else:
+            word = state.lower()
+        if word not in seen:
+            seen.add(word)
+            states.append(word)
+    return {"green": green, "summary": "checks: " + "/".join(states)}
+
+
+def pr_link(pr, label):
+    if pr.get("url"):
+        return '<a href="%s">%s</a>' % (esc(pr["url"]), label)
+    return label
+
+
+# ------------------------------------------------------------------ render
+
+CSS = """
+:root { color-scheme: dark;
+  --bg: #0c0e12; --panel: #14171d; --panel2: #191d24;
+  --fg: #d6dae2; --muted: #8a919e; --faint: #6d7480;
+  --line: #262b33; --line-strong: #333a44;
+  --accent: #7aa2f7; --amber: #e0af68; --red: #f7768e; --green: #9ece6a;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; padding: 0 14px 48px;
+  background: var(--bg); color: var(--fg);
+  font: 400 15px/1.5 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+.wrap { max-width: 720px; margin: 0 auto; }
+
+header.page { padding: 20px 0 14px; border-bottom: 1px solid var(--line); }
+h1 { font-size: 21px; margin: 0 0 6px; font-weight: 650; letter-spacing: -0.01em; }
+.meta { color: var(--muted); font-size: 12.5px;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+}
+.meta .sep { color: var(--faint); padding: 0 6px; }
+
+/* needs-you strip */
+.needs { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 0; }
+.need { flex: 1 1 30%; min-width: 0; max-width: 340px;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--panel); padding: 10px 12px 9px;
+}
+.need b { display: block; font-size: 24px; line-height: 1.15; font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.need b.quiet { color: var(--muted); }
+.need b.warn { color: var(--amber); }
+.need b.bad { color: var(--red); }
+.need span { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
+
+section { margin-top: 26px; }
+h2 { font-size: 15px; font-weight: 650; color: var(--fg);
+  margin: 0 0 10px; padding-top: 2px;
+}
+h2 .n { color: var(--faint); font-weight: 500; font-size: 13px; padding-left: 4px; }
+
+ul.rows { list-style: none; margin: 0; padding: 0; }
+ul.rows.condensed li.row { padding: 8px 10px; margin-bottom: 6px; }
+li.row.group { background: transparent; border-color: transparent;
+  padding: 6px 2px 2px; margin: 10px 0 6px; }
+li.row.group:first-child { margin-top: 0; }
+li.row.group + li.row { margin-top: 2px; }
+li.row { background: var(--panel); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px; margin-bottom: 8px;
+}
+li.row:last-child { margin-bottom: 0; }
+
+.r1 { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.badge { display: inline-block; flex: none; font-size: 11px; line-height: 1.45;
+  font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase;
+  border-radius: 4px; padding: 1px 7px 2px; color: #0c0e12;
+}
+.badge.st-running { background: var(--accent); }
+.badge.st-blocked { background: var(--amber); }
+.badge.st-todo { background: var(--faint); }
+.badge.st-alive { background: var(--accent); }
+.badge.st-stuck { background: var(--amber); }
+.badge.st-orphan { background: var(--red); }
+.badge.st-draft { background: var(--faint); }
+.badge.st-green { background: var(--green); }
+.badge.st-failing { background: var(--red); }
+
+.who { color: var(--muted); font-size: 13px; margin-left: auto; white-space: nowrap; }
+.who b { color: var(--fg); font-weight: 600; }
+.r2 { margin-top: 4px; word-break: break-word; overflow-wrap: anywhere; }
+.r2 .t { font-size: 14.5px; }
+.r2 .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.chan { color: var(--muted); font-size: 12px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 100%;
+}
+.r2 .sub .sep { color: var(--faint); padding: 0 5px; }
+.age { font-variant-numeric: tabular-nums; }
+.mono { font-family: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 12px; color: var(--muted);
+}
+a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+a:hover, a:focus-visible { text-decoration: underline; }
+
+.empty { border: 1px dashed var(--line-strong); border-radius: 10px;
+  color: var(--muted); font-size: 13.5px; padding: 14px 12px; text-align: center;
+}
+.err { border: 1px solid var(--line-strong);
+  border-radius: 10px; background: var(--panel); color: var(--muted);
+  font-size: 12.5px; padding: 10px 12px; word-break: break-word; overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+footer { margin-top: 34px; color: var(--muted); font-size: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px; font-variant-numeric: tabular-nums;
+}
+"""
+
+
+def badge(status):
+    return '<span class="badge st-%s">%s</span>' % (esc(status), esc(status))
+
+
+def esc_attr(value):
+    return html.escape(str(value), quote=True)
+
+
+def render_agent_row(agent, now):
+    started = agent["started_at"]
+    age = rel_time(started, now) if started else "age unknown"
+    argv0 = agent.get("cmd") or "agent"
+    return (
+        '<li class="row">'
+        '<div class="r1">'
+        + badge(agent["class"])
+        + '<span class="mono">' + esc(argv0) + " · pid " + esc(agent["pid"]) + "</span>"
+        + '<span class="who age">' + esc(age) + "</span>"
+        + "</div>"
+        '<div class="r2"><div class="mono">' + esc(agent["cwd"]) + "</div></div>"
+        "</li>"
+    )
+
+
+def render_board_row(card, now):
+    last = ""
+    if card["last_comment_at"] is not None:
+        last = ('<span class="sep">·</span>last comment '
+                + esc(rel_time(card["last_comment_at"], now)))
+    title = esc(card["title"])
+    if card["id"]:
+        title = ('<a id="card-' + esc(card["id"]) + '" href="#card-'
+                 + esc(card["id"]) + '">' + title + "</a>")
+    return (
+        '<li class="row">'
+        '<div class="r1">' + badge(card["status"])
+        + '<span class="who"><b>' + esc(card["person"]) + "</b>"
+        + (" (" + esc(card["assignee"]) + ")" if card["assignee"] and
+           card["assignee"] != card["person"].lower() else "")
+        + "</span></div>"
+        '<div class="r2"><div class="t">' + title + "</div>"
+        '<div class="sub">opened ' + esc(rel_time(card["created_at"], now))
+        + last + "</div></div>"
+        "</li>"
+    )
+
+
+def render_pr_row(pr, now):
+    if pr["draft"]:
+        state = badge("draft")
+    elif pr["green"] is False:
+        state = badge("failing")
+    else:
+        state = badge("green")
+    line2 = (esc(pr["checks"]["summary"])
+             + '<span class="sep">·</span>branch '
+             + esc(pr["branch"]))
+    title = pr_link(pr, esc(pr["title"]))
+    return (
+        '<li class="row">'
+        '<div class="r1">' + state
+        + '<span class="mono">#' + esc(pr["number"]) + "</span></div>"
+        '<div class="r2"><div class="t">' + title + "</div>"
+        '<div class="sub">' + line2 + "</div></div>"
+        "</li>"
+    )
+
+
+def render_discord_row(group, channels, now):
+    chat_id = group["chat_id"]
+    thread_id = group["thread_id"]
+    sessions = sorted(
+        group["sessions"], key=lambda s: s["last_activity_at"] or s["started_at"] or 0,
+        reverse=True,
+    )
+    latest = sessions[0]
+    channel = channel_display_name(chat_id, thread_id, channels)
+    desc = latest["last_activity_description"] or latest["title"] or "no description"
+    active = [s for s in sessions if s["ended_at"] is None]
+    sub = (esc(rel_time(latest["last_activity_at"] or latest["started_at"], now))
+           + '<span class="sep">·</span>'
+           + ("%d active / %d session%s" % (len(active), len(sessions), "s" if len(sessions) != 1 else "")))
+    return (
+        '<li class="row">'
+        '<div class="chan mono" title="' + esc(channel) + '">'
+        + esc(channel) + "</div>"
+        '<div class="r2"><div class="t">' + esc(desc) + "</div>"
+        '<div class="sub">' + sub + "</div></div>"
+        "</li>"
+    )
+
+
+def channel_display_name(chat_id, thread_id, channels):
+    """Display name for a chat/thread; raw id when the directory is unknown."""
+    def fmt(entry):
+        name, ctype = entry
+        return "#" + name if ctype == "channel" else name
+
+    if thread_id:
+        full = channels.get(chat_id + ":" + thread_id)
+        if full:
+            return full[0]
+        base = channels.get(chat_id)
+        if base:
+            return fmt(base) + " / thread " + str(thread_id)[-6:]
+        return str(chat_id)[-8:] + " / thread " + str(thread_id)[-6:]
+    base = channels.get(chat_id)
+    return fmt(base) if base else chat_id
+
+
+def render_needs_you(needs_agents, blocked, prs, green_unmerged, pr_error, now):
+    need_cards = []
+
+    def add(count, label, cls):
+        style = "quiet" if count == 0 else cls
+        need_cards.append(
+            '<div class="need"><b class="' + style + '">'
+            + esc(count) + "</b><span>" + esc(label) + "</span></div>"
+        )
+
+    add(needs_agents,
+        "stuck or orphan agent%s" % ("s" if needs_agents != 1 else ""), "bad")
+    add(blocked, "blocked card%s" % ("s" if blocked != 1 else ""), "warn")
+    if pr_error is None:
+        add(green_unmerged, "green PR%s waiting to merge" % ("" if green_unmerged == 1 else "s"), "warn")
+    else:
+        need_cards.append('<div class="need"><b class="quiet">—</b>'
+                          "<span>PR status unavailable</span></div>")
+    return '<div class="needs">' + "".join(need_cards) + "</div>"
+
+
+def page_prefix(agents, cards, prs):
+    running = sum(1 for a in agents if a["class"] == "alive")
+    working = sum(1 for c in cards if c["status"] == "running")
+    return "%d alive · %d working" % (running, working)
+
+
+def main(argv=None):
+    argv = argv if argv is not None else sys.argv[1:]
+    if argv and argv[0] == "--version":
+        print("agent-dash 1.0")
+        return 0
+    now = time.time()
+
+    agents = live_agents()
+    cards = board_cards()
+    channels = channel_map()
+    discord = discord_groups()
+    prs, pr_error = fetch_prs()
+
+    stuck_or_orphan = sum(1 for a in agents if a["class"] in ("stuck", "orphan"))
+    blocked = sum(1 for c in cards if c["status"] == "blocked")
+    green_unmerged = sum(1 for p in (prs or []) if p["green"] and not p["draft"])
+
+    parts = []
+    parts.append("<!DOCTYPE html>\n<html lang=\"en\">\n<head>")
+    parts.append('<meta charset="utf-8">')
+    parts.append('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    parts.append('<meta http-equiv="refresh" content="60">')
+    parts.append("<title>agent-dash</title>")
+    parts.append("<style>" + CSS + "</style>\n</head>\n<body>")
+    parts.append('<div class="wrap">')
+
+    # header
+    gen = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(now))
+    parts.append(
+        '<header class="page"><h1>agent-dash</h1>'
+        '<div class="meta">generated ' + esc(gen)
+        + '<span class="sep">·</span>auto-refresh 60s</div>'
+        '<div class="meta">' + esc(page_prefix(agents, cards, prs))
+        + ' · read-only</div></header>'
+    )
+
+    # 1. needs-you strip
+    parts.append(render_needs_you(stuck_or_orphan, blocked, prs, green_unmerged, pr_error, now))
+
+    # 2. live agents
+    parts.append('<section id="agents"><h2>Live agents<span class="n">'
+                 + esc(len(agents)) + "</span></h2>")
+    if agents:
+        parts.append('<ul class="rows condensed">')
+        count = {"alive": 0, "stuck": 0, "orphan": 0}
+        for cls in ("stuck", "orphan", "alive"):
+            group = [a for a in agents if a["class"] == cls]
+            if not group:
+                continue
+            count[cls] = len(group)
+            parts.append('<li class="row group"><div class="r1">'
+                         + badge(cls)
+                         + '<span class="who">' + esc(len(group))
+                         + (" agent" if len(group) == 1 else " agents")
+                         + "</span></div></li>")
+            parts.extend(render_agent_row(a, now) for a in group)
+        parts.append("</ul>")
+    else:
+        parts.append('<div class="empty">no agent processes running</div>')
+    parts.append("</section>")
+
+    # 3. board
+    parts.append('<section id="board"><h2>Board<span class="n">'
+                 + esc(len(cards)) + "</span></h2>")
+    if cards:
+        parts.append('<ul class="rows">')
+        parts.extend(render_board_row(c, now) for c in cards)
+        parts.append("</ul>")
+    else:
+        parts.append('<div class="empty">no active cards (running, blocked, todo)</div>')
+    parts.append("</section>")
+
+    # 4. PRs
+    parts.append('<section id="prs"><h2>PRs · tanda<span class="n">'
+                 + esc(len(prs) if prs is not None else "—") + "</span></h2>")
+    if pr_error is not None:
+        parts.append(
+            '<div class="err"><b>PR list unavailable</b><br>'
+            + esc(pr_error) + "</div>"
+        )
+    elif prs:
+        parts.append('<ul class="rows">')
+        parts.extend(render_pr_row(p, now) for p in prs)
+        parts.append("</ul>")
+    else:
+        parts.append('<div class="empty">no open PRs</div>')
+    parts.append("</section>")
+
+    # 5. discord
+    parts.append('<section id="discord"><h2>Discord<span class="n">'
+                 + esc(len(discord)) + "</span></h2>")
+    if discord:
+        discord.sort(key=lambda g: max(
+            s["last_activity_at"] or s["started_at"] or 0 for s in g["sessions"]
+        ), reverse=True)
+        parts.append('<ul class="rows">')
+        parts.extend(render_discord_row(g, channels, now) for g in discord)
+        parts.append("</ul>")
+    else:
+        parts.append('<div class="empty">no Discord sessions</div>')
+    parts.append("</section>")
+
+    parts.append(
+        "<footer>read-only · generated by agent-dash at "
+        + esc(time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(now)))
+        + "</footer>"
+    )
+
+    parts.append("</div>\n</body>\n</html>\n")
+    html_out = "".join(parts)
+
+    out = os.environ.get("AGENT_DASH_OUT", OUTPUT_PATH)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(html_out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
