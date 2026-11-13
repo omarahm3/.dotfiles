@@ -1,17 +1,3 @@
-hl.monitor({
-    output = "HDMI-A-1",
-    mode = "2560x1440@59.95",
-    position = "0x0",
-    scale = 1
-})
-
-hl.monitor({
-    output = "eDP-2",
-    mode = "2560x1600@240",
-    position = "2560x0",
-    scale = 1
-})
-
 hl.config({
     misc = {
         vrr = 1
