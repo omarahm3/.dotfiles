@@ -15,3 +15,8 @@ fish/.config/fish/completions/bun.fish
 
 # Rewritten by lazy.nvim on every plugin update
 lazy-lock.json
+
+# Per-machine display layout (written by nwg-displays, loaded only if present)
+hypr/.config/hypr/monitors.*
+hypr/.config/hypr/workspaces.*
+sway/.config/sway/config.d/output
