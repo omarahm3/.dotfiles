@@ -5,7 +5,7 @@
 - Re-save the snapshot after every install (load restores the app baked into it).
 
 ## Getting data out of a RELEASE staging build
-- babel transform-remove-console strips ALL console.* in release: console logs are invisible.
+- babel transform-remove-console strips console.log/info/debug in release (error and warn are kept): ordinary logs are invisible.
 - Hidden testID'd text probes: readable by `adb shell uiautomator dump` while the app is up, but Maestro's saved failure hierarchy drops them, and each flow's snapshot load resets app state.
 - Device files: expo-file-system refuses raw /storage/emulated/0/... paths (silent catch); snapshot loads wipe device storage anyway.
 - WORKS: `(globalThis as any).nativeLoggingHook?.('[TAG] ' + line, 1)` (logcat tag ReactNativeJS, not stripped) + stream logcat to a host file for the whole suite: `while true; do adb logcat -v time ReactNativeJS:V *:S >> /tmp/tanlock.log; sleep 1; done`.
@@ -25,6 +25,11 @@ Correlations seen at the send moment (connect blips ~3 s after recording stops, 
 2. The failing op names the parent: e.g. `CREATE [5822] RCTView` + `INSERT [5822]->[3048] @16` = a new child added to parent 3048, which native already deleted.
 3. Identify the component from the SIBLINGS' `UPDATE LAYOUT [id]->[parent]: x y w h` lines: identical widths at a regular x step with varying heights = a live bar list (waveform/level meter); then grep the code for the render that maps a growing array into that container. Tags repeat identically across runs restored from the same snapshot, so two failures with the same parent tag are the same view.
 4. Usual code causes: (a) a list keyed by index that grows per high-frequency event (metering, progress) and so CREATE+INSERTs views while the container can unmount on a phase change; render a fixed number of children and change only their props, and drop events after stop begins; (b) Reanimated `useAnimatedStyle`/`useAnimatedProps` hooks living in a PARENT and styling a child that unmounts mid-animation (move the hook into the component that owns the view); (c) `animatedProps` on react-native-svg elements. Card it with the failing mount op, sibling geometry, parent tag and suspect file:line; device proof = the flow alone 10x with 0 `Unable to find viewState` events (dedupe by timestamp; logcat carries over between runs).
+
+## Auth deep link lands on an error screen (reset/magic link "expired")
+1. Server side first: GoTrue container log (`docker ps` name contains `auth`, e.g. `supabase_auth_tanda`), filter JSON lines for `/recover`, `/verify`, `/token` with status and `grant_type`. `POST /token grant_type=pkce 200` = the server issued a session, so the error screen is the app's own handling, not an expired link.
+2. App side: count the `[TANLOCK]` `auth.exchangeCodeForSession` (or `setSession`/`verifyOtp`) `start` lines in logcat around the link open. Two exchanges for one code = double handling: a PKCE code is single-use and the verifier is removed after the first, so the second returns `{error}` in ms with no network call, and that error drives the screen. Before PKCE a double `setSession` was harmless, so this appears exactly when a PR switches auth links to PKCE.
+3. `git grep exchangeCodeForSession` for every caller (app-level link handler + the screen) and card it: one owner per code (single-flight keyed by the code), a re-delivered link must not flip an established session to invalid, test that fails on develop, device proof = `journey-reset-link` passes.
 
 ## React Native gotchas found
 - RN's built-in URL (no react-native-url-polyfill in Tanda) has no usable pathname/host/searchParams: any `new URL(x).pathname` check silently fails on device while bun tests pass. Parse by hand.
