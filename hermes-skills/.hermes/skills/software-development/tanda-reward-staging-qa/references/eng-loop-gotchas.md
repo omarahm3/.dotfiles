@@ -1,0 +1,13 @@
+# eng-loop / gate gotchas (learned 21-22 Dec 2026)
+
+- After editing ANY sealed script (juno-gate.py SEALED list: eng-loop.py, tanda-proof-red.py, tan-pr-body.py, tanda-light-check.py, tamper guard, ...) run `python3 ~/.hermes/scripts/juno-gate.py seal` immediately, or every sweep alerts "changed outside Hermes".
+- eng-loop cron deliveries queue while a turn holds the lease and arrive minutes late; before acting on an ALERT, check the newest file in `~/.hermes/cron/output/4f407d07e618/` (and `integrity()` for seal alerts).
+- CodeRabbit rewrites the PR body ~1 s after a push from a stale copy, putting the old gate block back. tan-pr-body.py now writes, waits 25 s, verifies, retries 4x. If "gate block is stale" persists, check `userContentEdits` for coderabbitai.
+- Conflicts and real DB-job REDs used to leave the card at Ship with nobody on it; eng-loop now moves the card to In Progress for Vale itself. A develop-merge conflict on a PR with no SHIP at head is NOT auto-updated: tell Vale on the card.
+- DB job GREEN carries to a later head only if the diff between them avoids supabase/, *.sql, packages/server|shared, scripts/, deps, and mobile database/migrations|schema. Finished GREENs are posted every tick (post_finished_db_greens) even if the PR went behind.
+- Mobile SQLite schema changes (database/migrations, schema.ts) now trigger the DB job: a local column without a parity-allowlist entry breaks db:parity on develop for the NEXT DB PR (#1088 -> #1090/#1083).
+- Duplicate supabase migration timestamps across open PRs: check all open PRs' `supabase/migrations/` and local `database/migrations/00NN` before merge; block with a review THREAD (plain comments do not stop eng-loop).
+- VPS disk: DB job needs ~16 GB free at start (uses ~7.5 GB, floor 8 GiB checked between steps). Safe to clear: uv cache, ~/.npm/_cacache, unused ~/.npm/_npx dirs, ~/.bun/install/cache, /tmp metro/node caches. Never touch docker volumes supabase_db_tanda / supabase_storage_tanda (dev data).
+- Tamper guard: agents editing gate scripts via python heredocs slipped past the old regex; the guard now refuses any command naming a gate file plus any write primitive.
+- tanda-proof-red.py killed mid-run used to leave the card worktree with non-test files reverted; it now turns SIGTERM/SIGHUP into an exit so its finally restores. If a gate refuses "tree changed", check the worktree for reverted source files before blaming the agent.
+- Native-change triage for promotes: swift/kt, modules/*/ios|android, plugins/, app.config.ts, targets/ = store build; OTA only when the iOS+Android fingerprint inputs are untouched. Selective promote = cherry-pick OTA-safe commits onto a branch off master (no reverts on master).

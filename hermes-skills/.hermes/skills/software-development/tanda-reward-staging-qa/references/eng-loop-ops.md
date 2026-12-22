@@ -1,12 +1,35 @@
-# eng-loop operations: lessons (Dec 2026)
+# eng-loop operations
 
-- Sealed scripts (juno-gate.py SEALED list: eng-loop.py, tanda-proof-red.py, tan-pr-update.sh, gate scripts...): after ANY edit run `python3 ~/.hermes/scripts/juno-gate.py seal` immediately, or every sweep alerts "changed outside Hermes since it was sealed". Diff against a .bak first so the seal never hides a foreign change.
-- Cron deliveries queue while Hermes is mid-turn (`last_status: delivery_queued`), so alerts arrive minutes late. Before acting on a repeated alert, read the newest file in `~/.hermes/cron/output/<job_id>/`: that is the live state.
-- Isolated DB job (tanda-ci-db-isolated.sh) refuses below 8 GiB free, checked between steps; one run uses ~7.5 GB, so it needs ~16 GB free AT START. The VPS disk sits ~93-95%. Safe regenerable space: `uv cache clean`, `npm cache clean --force` (~/.npm/_cacache), unused ~/.npm/_npx dirs (keep ones a running process uses), ~/.cache/tanda-ci/bun-install-cache, /tmp metro/node-compile caches. NEVER touch docker volumes supabase_db_tanda / supabase_storage_tanda (dev DB, fingerprinted). Project dirs (capture spikes) need the founder's OK.
-- Rerun a refused DB job: move `~/.hermes/state/eng-loop/jobs/db-<pr>-<sha>.*` to `../jobs-refused/`; next tick relaunches.
-- DB green carries to later heads when the diff since the green head has no supabase/, *.sql, packages/server|shared, scripts/, package.json, bun.lock (eng-loop db_green, added 21 Dec after migration PRs starved behind constant app merges).
-- tanda-proof-red.py temporarily reverts a PR's non-test files; if killed it used to leave the card worktree reverted (next gate: "HEAD or tree changed"). Now SIGTERM/SIGHUP run the restore. If a worktree shows reverted PR files with no proof-red running, verify they equal the merge-base and `git checkout HEAD -- .`.
-- A card stuck at Ship with a develop-merge CONFLICT is not picked up by anyone: move it to In Progress with the conflicting files and 'keep both behaviours'.
-- Two open migration PRs can pick the same timestamp version (seen: 20261221120000 on #1066 and #1067). Compare `supabase/migrations` names across open PRs; block the later one with a review THREAD (plain comments do not stop eng-loop merges) and resolve it after the rename.
-- A DB job can finish GREEN while its PR is behind develop; eng-loop now posts every finished GREEN each tick (post_finished_db_greens, `.posted` marker). If a green is missing from the PR comments, carry-over cannot work: post it from the job's .out.
-- Selective promote (OTA-safe): cherry-pick JS/server commits onto a branch off master (`release/promote-<ver>-ota-N`), verify no package.json/app.config.ts/eas.json/plugins/bun.lock/supabase/ diff vs master (iOS fingerprint inputs), CircleCI gate, merge --merge, CD 'Push OTA update', then Fly deploy tanda-api from the merge sha if server changed. Script: ~/.hermes/scripts/promote-go.sh <pr>. Native changes (Swift/Kotlin, modules/*/ios|android, widgets targets, config plugins) wait for a store build.
+Depth for the Eng-loop merge path section of SKILL.md. Rules already stated there (DB-job path filter, green carry-over, disk floor, CodeRabbit body race, proof-red revert, conflict/RED hand-off, delayed cron deliveries) are not repeated here.
+
+## Editing a sealed script
+1. `cp <file> <file>.bak-<reason>` first, so the seal can be checked against a known diff.
+2. Edit by temp file + `mv` when a running bash process may be reading it (gate scripts).
+3. `python3 -m py_compile` / `bash -n`, then `diff <file>.bak-<reason> <file>` shows ONLY your change.
+4. `python3 ~/.hermes/scripts/juno-gate.py seal` in the same step. `seal` re-hashes every SEALED file, so an unreviewed foreign edit elsewhere gets blessed: run `integrity()` (below) before sealing and stop if it lists a file you did not touch.
+5. Check: `python3 -c "import importlib.util,sys; s=importlib.util.spec_from_file_location('jg','juno-gate.py'); m=importlib.util.module_from_spec(s); sys.argv=['x']; s.loader.exec_module(m); print(m.integrity())"` -> `[]`.
+6. A tamper alert that still arrives afterwards is a queued delivery if the newest file in `~/.hermes/cron/output/<eng-loop job id>/` no longer has it; answer once, then stay silent on the copies.
+
+## Tamper alert on a file Hermes did NOT edit
+Treat it as real.
+1. `stat -c '%y' <file>` for the time of the write.
+2. Find the writer in each agent's session store, read-only: `sqlite3 "file:~/.hermes/profiles/<p>/state.db?mode=ro" "select id,session_id,substr(coalesce(tool_calls,content),1,400) from messages where id > (select max(id)-3000 from messages) and coalesce(tool_calls,content) like '%<file name>%' order by id desc"` (implementer and reviewer first; `~/.claude/projects/*/*.jsonl` for Claude Code sessions).
+3. Review the change on its merits; keep or restore from the `.bak`, then seal (procedure above).
+4. Close the route in `agent-gate-tamper-guard.py`: `GATE_FILES` must list EVERY script in juno-gate.py `SEALED` (they drift apart when a script is sealed but not guarded), and the any-route rule refuses a command that names a gate file AND contains a write primitive anywhere (`.write(`, `write_text`, `open(..,'w')`, `.replace(`, `sed -i`, `perl -i`, tee/cp/mv/rm/chmod/truncate/`ln -s`). A filename-after-`open(` regex alone misses `f='x.py'; open(f,'w')`.
+5. Test the rule against the offending command (must BLOCK) and against `grep`, `sed -n`, and running the gate with `> out.md` (must allow) before sealing the guard itself.
+6. Tell the founder who edited what, whether the change was kept, and what now blocks that route.
+
+## Board hygiene the loop does not cover
+- Juno follow-up copies (`tan-start-card.py`) often sit in Blocked with no blocker. Read the card: a test-provable one goes to Ready (device items belong in the handoff, never a block).
+- A card in Blocked whose PR has a Juno CHANGES verdict and no push since: move it to In Progress with "address Juno's findings" and list the HIGH findings in the note.
+- A DB-job RED on a check the PR never touched (e.g. `db-parity` on another PR's column) is develop's fault. Put the one-line fix in ONE PR and tell the other PR's implementer not to copy it; two PRs adding the same allowlist line in different words conflict with each other on merge.
+
+## Release-pipeline PRs (founder decision, block first)
+A PR that changes `runtimeVersion`, `updates.codeSigning*`, or CD fingerprint/route logic changes what every installed user receives:
+- `runtimeVersion: { policy: 'fingerprint' }` replacing a fixed version: no OTA published after it reaches any already-installed store binary until users update.
+- Code signing: binaries built with the certificate reject unsigned OTAs, so the private key must exist as the `EAS_UPDATE_PRIVATE_KEY` GitHub secret (generated and stored by Hermes or the founder, never pasted in chat) before any signed binary ships.
+- A newly fingerprinted platform has no CD cache entry: the first master push misses, blocks the OTA and starts a native build.
+Block it with a file-level review thread (the line must be inside the diff, else HTTP 422; line 1 of a new file always works), give him hold / merge / partial options with a recommendation (ship together with the next store build), and keep the rest of the board moving.
+
+## Selective promote
+Procedure in `prod-release-selective.md` §0; runner `~/.hermes/scripts/promote-go.sh <pr>` (CircleCI wait, merge, CD watch, OTA list, Fly deploy, public checks).

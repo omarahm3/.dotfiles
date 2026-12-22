@@ -1,4 +1,4 @@
-# Mac rig: diagnosing release-build failures (lessons, Dec 2026)
+# Mac rig: diagnosing release-build failures
 
 ## Snapshot validity
 - A signed-in snapshot is only valid if its session row exists in the restored DB template. Re-baseline order: restore template -> fresh sign-in on device -> confirm session row in DB -> reset-db.sh template + snapshot.sh save back to back. A session missing from the DB looks like random sign-outs ~30 min later (refresh_token_not_found) and poisons every later flow.
