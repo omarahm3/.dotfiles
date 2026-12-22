@@ -20,7 +20,8 @@ Treat it as real.
 6. Tell the founder who edited what, whether the change was kept, and what now blocks that route.
 
 ## Board hygiene the loop does not cover
-- Juno follow-up copies (`tan-start-card.py`) often sit in Blocked with no blocker. Read the card: a test-provable one goes to Ready (device items belong in the handoff, never a block).
+- Juno follow-ups started by `tan-start-card.py` often sit in Blocked with no blocker. Read the card: a test-provable one goes to Ready or Todo (device items belong in the handoff, never a block). The warden starts a Vale-owned Ready card (no waitingOn) into a free slot (Todo + wake); before 22 Dec nothing consumed Ready and cards sat there 15-22 h.
+- `tan-start-card.py` never copies a card: it assigns the original to Vale with its creator's key (copy only if that key gets 403). Old twins (Juno original in Backlog + Hermes copy) are cancelled pointing at the copy that carries the work.
 - A card in Blocked whose PR has a Juno CHANGES verdict and no push since: move it to In Progress with "address Juno's findings" and list the HIGH findings in the note.
 - A DB-job RED on a check the PR never touched (e.g. `db-parity` on another PR's column) is develop's fault. Put the one-line fix in ONE PR and tell the other PR's implementer not to copy it; two PRs adding the same allowlist line in different words conflict with each other on merge.
 
