@@ -11,3 +11,13 @@
 - Two open migration PRs can pick the same timestamp version (schema_migrations_pkey clash). Compare supabase/migrations names across open PRs; block with a review THREAD (plain comments never stop eng-loop).
 - Release-pipeline PRs (runtimeVersion policy, OTA code signing, cd.yml) need the founder's go: runtimeVersion '2.0.1' -> fingerprint means no OTA reaches any current store binary; signing needs a private key + EAS_UPDATE_PRIVATE_KEY secret; Android fingerprint cache starts empty.
 - PKCE auth links: a code is single-use; two exchangeCodeForSession callers made every reset link show "Link expired" (TAN-423). Mac journey-reset-link catches it; GoTrue logs show /token pkce 200 while the app shows the error.
+
+## Added 22 Dec 2026
+- Card Blocked with an open PR: read ~/.hermes/state/juno-gate/gate.log first. R5 (repeated findings) / R8 holds need `juno-gate.py rca <pr> --cause .. --change ..` from Hermes; not the implementer parking it. Check the fix round actually touched the findings (a develop-only merge is not a fix).
+- A tamper alert you did not cause is real: find the writer in profile state.db `messages.tool_calls`. Vale edited tanda-light-check.py via `python3 -` heredoc; the guard now blocks any command naming a gate file plus a write primitive, and GATE_FILES must mirror SEALED.
+- Never edit tanda-ci-db-isolated.sh while a DB job runs: bash reads the script live.
+- Bash: `if cmd; then return 0; fi; rc=$?` yields rc=0. Use `cmd && return 0; rc=$?`. That bug reported failing typegen-fresh as GREEN, so parity-catalog.generated.json drifted on develop unnoticed.
+- A broken migration (e.g. `DROP TRIGGER IF EXISTS x ON <dropped table>` still errors) leaves CI Postgres down -> dozens of "no live Postgres" suites. eng-loop treats it as infra only if start.log has no `^ERROR:`; infra REDs rerun x2, never route to Vale.
+- Migration version collisions came from round placeholders (…100000/…120000, six in one night): gate step migration-version (tanda-migration-version-check.py) + eng-loop merge check now refuse a version on develop/open PRs.
+- Local SQLite columns need db:parity too (localOnly in parity-allowlist.ts); eng-loop DB_PATHS include packages/mobile/src/services/database/{migrations,schema}.
+- Card worktrees symlink node_modules -> ~/projects/tanda-develop/node_modules; missing link = "Cannot find type definition file for 'bun'". tan-pr-update.sh restores it.

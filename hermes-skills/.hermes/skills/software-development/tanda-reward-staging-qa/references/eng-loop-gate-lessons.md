@@ -1,0 +1,17 @@
+# eng-loop / gate lessons (21-22 Dec 2026)
+
+- Sealed gate scripts (juno-gate.py SEALED list): after ANY edit run `python3 ~/.hermes/scripts/juno-gate.py seal` immediately, or every sweep alerts "changed outside Hermes". Cron deliveries lag (delivery_queued): check `~/.hermes/cron/output/4f407d07e618/` newest file before treating an alert as live.
+- A tamper alert you did not cause is real: find the writer in `profiles/implementer/state.db` messages (Vale once edited tanda-light-check.py via a python heredoc). agent-gate-tamper-guard.py now blocks gate-file name + any write primitive; keep its GATE_FILES in sync with SEALED.
+- CodeRabbit rewrites the PR body ~1 s after a push from a stale copy, reverting the gate block. tan-pr-body.py now writes, waits 25 s, verifies, retries x4.
+- Duplicate supabase migration versions (Vale reuses round placeholders like 20261222120000): pre-review gate step `migration-version` (tanda-migration-version-check.py) fails it; eng-loop merge_verdict refuses a version already on develop. Block an open PR with a review THREAD (plain comments do not stop eng-loop merges).
+- Isolated DB job needs ~16 GB free at start (uses ~7.5 GB, 8 GiB floor checked between steps). Safe space: uv cache, ~/.npm/_cacache, unused ~/.npm/_npx dirs, ~/.cache/tanda-ci/bun-install-cache. NEVER touch dangling docker volumes supabase_db_tanda / supabase_storage_tanda (dev data). Re-run a refused job by moving its `state/eng-loop/jobs/db-<pr>-<sha>.*` files aside.
+- DB GREEN carries to a later head only if the delta avoids supabase/, *.sql, packages/server|shared, scripts/, deps, mobile database/migrations|schema. post_finished_db_greens posts evidence even when the PR went behind mid-job.
+- Mobile SQLite schema changes need a parity-allowlist entry (localOnly) or develop fails db:parity for every later DB PR; those paths now trigger the DB job.
+- Conflicts and real DB-job REDs now auto-move the card to In Progress for Vale. Infra REDs (disk refusal, or integration 'none answered after' with NO `^ERROR:` in start.log) are not routed; eng-loop reruns them 2x per head.
+- Card Blocked with an open PR: check `~/.hermes/state/juno-gate/gate.log` FIRST for an R5 hold (same findings repeated) — it needs Hermes `juno-gate.py rca <pr> --cause .. --change ..`, not Vale. A fix round that is only a develop merge is not a fix round; demand Juno's exact examples as failing tests.
+- DB job with 29 'requires a live Postgres ... none answered': read start.log; a migration ERROR (e.g. DROP TRIGGER ON a dropped table — IF EXISTS covers only the trigger) leaves Postgres down. Would fail prod too.
+- tanda-ci-db-isolated.sh typegen retry used `rc=$?` after `if ..; fi` (always 0) until 22 Dec, so earlier GREENs masked typegen-fresh drift. Never edit that script while a job runs (bash reads it live).
+- Card worktrees share ~/projects/tanda-develop/node_modules via symlink; missing link = typecheck "Cannot find type definition file for 'bun'". tan-pr-update.sh restores it.
+- proof-red step mutates the card worktree; a killed run left it reverted (now SIGTERM-safe). If a gate says "tree changed", check `git status` in the worktree and restore to HEAD when the diff equals the merge-base.
+- Load flakes: re-run the failing test alone 3x at the same head before routing anything; eng-loop re-runs a failed FAST gate once per head.
+- PKCE auth codes are single-use: any second exchangeCodeForSession shows "Link expired" (TAN-423). journey-reset-link catches it.
