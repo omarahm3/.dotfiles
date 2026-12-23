@@ -1,5 +1,6 @@
 return {
 	"supermaven-inc/supermaven-nvim",
+	enabled = false, -- server returns DEPLOYMENT_DISABLED
 	config = function()
 		require("supermaven-nvim").setup({
 			keymaps = {
