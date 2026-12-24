@@ -97,3 +97,7 @@ set -x N_PREFIX "$HOME/n"; contains "$N_PREFIX/bin" $PATH; or set -a PATH "$N_PR
 
 # strix
 fish_add_path /home/mrgeek/.strix/bin
+
+
+# Added by Antigravity CLI installer
+set -gx PATH "/home/mrgeek/.local/bin" $PATH
