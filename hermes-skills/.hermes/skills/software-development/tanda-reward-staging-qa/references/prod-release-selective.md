@@ -11,6 +11,11 @@ Use when the founder names EXACT migrations to apply ("these two, nothing else")
 - After the run: confirm production is healthy and SAY SO unprompted in the same report: Fly logs since deploy (0 errors/5xx), Sentry issues `lastSeen` after the merge time (separate rig noise like the staging Tailscale host from user events), OTA group + platforms. The founder expects the "all good" check without asking; a release report that stops at "deployed" is incomplete.
 - Record the release (merge sha, CD run, OTA group, Fly vN) in the fact store.
 
+## 3c. Signed-OTA pitfalls (first signed OTA, PR #1138, 25 Dec 2026)
+- EAS Update code signing needs the EAS Production/Enterprise plan; account mrg3ek had none, so CD `Push OTA update` failed at `Signing updates`. `eas update` PUBLISHES the groups before signing, so a failed sign leaves UNSIGNED groups live on the production branch (check `channel:view production --json`, not only the step result). Never auto-retry or roll back on your own: report and wait.
+- CD's `fingerprint:generate` hashes (CI env) differed from the runtime `eas update` computed (= store fingerprints). The cache lookup keys on the CI hash, so OTA routing is right only by accident until that is aligned.
+- A promote watcher must gate branch deletion and "done" on CD rc, not on the merge alone.
+
 ## 1. Selective migration apply (no `supabase db push`, no `tanda-apply-migrations.py`: both apply every pending file)
 - Credentials: `PROD_SUPABASE_DB_URL` from `~/projects/tanda/.env`, read in-script only, never printed. No psql/psycopg on the box: use bun's built-in `import { SQL } from "bun"` with `max: 1`. Mask any URL in error output (`replace(/postgres(ql)?:\/\/\S+/g, "<URL>")`). Work in scratch (`~/.hermes/cache/scratch/<task>/`), never in `~/projects/tanda`.
 - Take the SQL from the exact commit: `git show <sha>:supabase/migrations/<file> > mig.sql`, record its sha256.
