@@ -15,6 +15,8 @@ description: Use when tester PRs, Maestro or DB jobs stall. Fixes.
 - Never stop or restart his local Supabase stack. His Homebrew CLI and the repo-pinned CLI want different images/config, so a restart can leave it down or pull images. If a config change needs a Supabase restart, ask him to do it his way, then verify (e.g. `docker inspect supabase_auth_tanda` env).
 - `omlx-server` never stops, whatever its memory use; never propose stopping it.
 - Be easy on the emulator: run flows one at a time (pause + quick health check between: `adb devices`, app on screen) rather than a 12-flow batch, unless he asks for a full run. Never loop emulator restarts; one failed retry -> stop and report.
+- The Android emulator for device checks runs on this Mac, not on his Windows laptop. An SSH OK covers only the machine and the task he names: do that and nothing else there. Before connecting, read the notes on this server and tell him everything you need from him in one message; when a login is refused, ask for the user name instead of trying guesses.
+- Before asking for the emulator, check that an installable build contains the code under test (`eas build:list` commit against the merge). If none does, ask for his OK to one cloud build, and wait until every card that needs a device check is merged so one build and one session cover them all. Confirm the saved snapshot exists before installing (the install replaces the test app and wipes its data), load it back at the end, and stop and report if it is missing.
 - When something you ran breaks his setup, stop at once, say exactly what you ran and what state it left, and ask; do not try a second fix on your own.
 
 ## Mac driver: the founder's own Claude Code session, driven by Hermes
