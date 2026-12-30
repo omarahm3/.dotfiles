@@ -11,3 +11,13 @@ He pastes the same order or the same yes into two chats. Each chat sees only its
 - **No tool reaches the other chat without his ask** (`work_tell` from an ordinary chat needs it). The other chat reads the session store too: state the split in plain words in your reply.
 - **`tanda-staging.sh verify` writes to the staging database** (a throwaway user, the sam-test entitlement refresh). When he says not to touch the database, `verify` is out too. Say "last write" with the `verify` time, not the migration time.
 - **Read the other chat's candidate against what he approved.** Its locale rule ran the i18n test folder alone; the approved rule also held 4 copy tests outside it. Its own reviewer had written that it did not check that. Prove the gap on the real tree (one edited string, one failing test) before you raise it.
+- **A merge that will not move can be the other chat's hold.** Read the open thread (`squad-pr-resolve.py <pr> list`) before treating it as a fault. When it waits for his ruling, put the question to him in your next reply with both options, what each costs him and your pick; never resolve it on your own.
+
+## Claude Code sending messages to Hermes
+
+Claude Code on this server reaches Hermes with `hermes -z`. A caller that wraps it in a time limit shorter than the work ends the client, Hermes stops the turn (`client_gone ... action=interrupt` in `logs/agent.log`), and a pipe such as `| cut` reports exit code 0 with no text.
+
+- Long requests go through `~/.hermes/scripts/ask-hermes.sh <name> <message file>`: it returns at once, allows 40 minutes and leaves `<name>.md` plus `<name>.status` (running, ok, FAILED) in `hermes-replies/inbox/` of the research folder.
+- To diagnose an empty reply: read `end_reason` and the last messages of the `source = 'oneshot'` sessions in `state.db`, then the caller's own command in `~/.claude/projects/*/*.jsonl`.
+- An interrupted request is partly done. List what was finished before it is sent again.
+- Prove the channel with one short reply and one longer than the old limit before saying that it works.
