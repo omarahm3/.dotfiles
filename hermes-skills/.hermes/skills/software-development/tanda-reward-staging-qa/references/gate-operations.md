@@ -40,6 +40,14 @@ Queued old-code gates will run the OLD steps when granted (bash keeps the old in
 - Route it to Claude headless, resuming the authoring session as a fork so its history is untouched: `claude -r <session-uuid> --fork-session -p "<review-only prompt>" --allowedTools "Read,Grep,Glob,Write(<dir>/REVIEW.md)"` in the background with notify. Relay the verdict table and any "not provable" file to the founder; seal only on his yes.
 - If you sealed by mistake: back up `integrity.json`, restore the affected entries to the sha256 of `git show HEAD:<file>` (alerts return, which is correct), and say so plainly in the next reply.
 
+## Merge-only hold (`HERMES HOLD:` review thread)
+- A file-level review thread whose first comment starts exactly with `HERMES HOLD:` stops `ready` and merge only. Hand-off (R4) and Juno's SHIP skip it through `squad-pr-resolve.py <pr> list --review`; the merge checks use the plain `list`, which still counts it. Real findings block everywhere as before.
+- Say on the card that the thread stays open, is not a finding and does not prevent a SHIP, or the implementer blocks himself on it.
+- Place it as soon as the PR opens: a clean SHIP merges within minutes. `resolve <id>` refuses a hold and `resolve-path` skips it; release with `squad-pr-resolve.py <pr> resolve <id> --commit <sha> --note "<why>" --release-hold`.
+- Preferred end of a hold: cut the release branch at the last wanted develop commit (full sha), prove it contains the wanted cards and none of the held ones, then release every hold. Later fixes for that build go to the release branch AND develop.
+- Held PRs all fall behind together, so expect conflicts between them after the release.
+- When a gate rule changes, trace every consumer of the same list (hand-off, review post, auto-ready, merge, resolve helper), not only the refusing one: loosening the hand-off alone left SHIP turning into CHANGES, and loosening SHIP let its auto-ready step run on a held draft. Test: `tests/test_merge_hold.py`.
+
 ## Checking whether reviews lost their tests
 Juno's sessions live in `profiles/reviewer/state.db` (titles `Review TAN-N ...`). Search messages for the error text and for `(pass)`/`(fail)` lines after the tan-lock call; `state/tan-lock/lock.log` shows `granted light/review pid ... (juno PR<n>)` per test run.
 
