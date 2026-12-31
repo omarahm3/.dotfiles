@@ -20,6 +20,16 @@ The API (`/tmp/api.log`) logs a request only when it COMPLETES, so a server hang
 5. Classify EVERY failing run from its own screenshot: two runs of the same flow can fail for unrelated reasons (lost POST vs a transcription miss like "Kofi" for "Coffee" vs a `429` from the API's per-IP voice limit after many re-runs through the proxy).
 Correlations seen at the send moment (connect blips ~3 s after recording stops, `handleLingerComplete for [100 CELLULAR]`) did NOT survive testing as causes; the voice case turned out to be the Fabric mount crash. Prove causation by changing one thing and re-running 5+ times before carding a network fix.
 
+## "Can't load" message while the phone is online
+1. Count the matching requests and their statuses in the staging API log for that window (`~/.pm2/logs/tanda-api-staging-out.log`, JSON lines with `timestamp`, `path`, `status_code`). All 200 means only that the requests which arrived were served; one lost on the way leaves no line.
+2. Line the failure time up with logcat: `Suspecting data stall`, the tcp fail rate, slow network probes, and other app requests that hung in the same minute. Call the test network the likely cause only when they coincide, and say "likely".
+3. Read the hook behind the message: which dependencies make it read again? A read that runs once and sets `failed` stays failed while `isOnline` stays true, so a short stall becomes a lasting error. That is an app gap even when the test network caused the stall, because a weak real connection does the same.
+4. List every read that can raise the same message and card them together, with a test where the read fails once, `isOnline` never changes, and the data shows without a remount.
+
+## Faults that come from the test driver
+- Open the app the way a person does (tap the icon or a notification) before carding a launch fault: `am start` can leave a spinner that normal opening never shows. Repeat a launch fault from the icon at least 10 times before you call it real.
+- Read the typed text back from the field before pressing send: scripted input right after a cold start can lose its last characters ("14" saved as "1"), which looks like a wrong amount or a doubled record. Redo that run, and card the lost characters separately as seen with scripted input only.
+
 ## Fabric mount crash (blank white screen, JS goes quiet)
 1. Find the dump: `grep -n 'dispatchMountItems: caught exception' <run.log>`; the lines after it list every `mountItem` of the failing batch, ending at `next mountItem triggered exception!`.
 2. The failing op names the parent: e.g. `CREATE [5822] RCTView` + `INSERT [5822]->[3048] @16` = a new child added to parent 3048, which native already deleted.
