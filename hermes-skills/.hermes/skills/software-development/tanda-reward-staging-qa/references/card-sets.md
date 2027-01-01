@@ -12,6 +12,16 @@
 - Check each defect's deciding line yourself with `git show origin/develop:<file> | sed -n` before filing.
 - Add the new ids to `cards.json` so the watcher lists them, and run `jan-growth-state.py` once to prove it.
 
+## Cards from a founder rulings message (tan-card.py)
+
+- File with `python3 ~/.hermes/scripts/tan-card.py new "<title>" <body.txt>`; keep each body as `cards/<letter>.txt` beside the evidence so it can be re-sent.
+- Edit a filed card with `aimpoint_card.api("PATCH", "/api/v1/tasks/<KEY>", {"description": body}, bot="HERMES")`, then verify with `tan-card.py read <KEY>` (grep the new words): neither the PATCH answer nor `tan-card.py show` prints the body.
+- A card already In Progress when you change its scope: also post a card comment naming what changed, so the builder re-reads before the PR.
+- "Top priority / ahead of X": set `priority` 3 and comment the order on the card; add a line to the monitor prompt to flag any other card starting first.
+- A ruling that says "tell me first what it does now": report the current behaviour (code read plus a server or device check) and hold that card until he answers; file the others.
+- Founder approvals of details (shops, wording, order) go on the card as a comment in his terms, so a reviewer sees them.
+- Every new key goes into the monitor's state script (`~/.hermes/scripts/tan604-605-state.sh` style, stable output) and the monitor cron prompt in the same step.
+
 ## Catching a gap after the merge
 
 The fix rides on the dependent card:

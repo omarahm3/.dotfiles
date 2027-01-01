@@ -14,6 +14,17 @@ He pastes the same order or the same yes into two chats. Each chat sees only its
 - **Read the other chat's candidate against what he approved.** Its locale rule ran the i18n test folder alone; the approved rule also held 4 copy tests outside it. Its own reviewer had written that it did not check that. Prove the gap on the real tree (one edited string, one failing test) before you raise it.
 - **A merge that will not move can be the other chat's hold.** Read the open thread (`squad-pr-resolve.py <pr> list`) before treating it as a fault. When it waits for his ruling, put the question to him in your next reply with both options, what each costs him and your pick; never resolve it on your own.
 
+## Hermes handing something to his Claude Code session
+
+Only when he asks ("tell the other Claude session", "hand it over").
+
+1. Find the owner by content, not by title: search `~/.claude/projects/-home-mrg-projects-tanda/*.jsonl` for the topic, then match the session id in `herdr agent list` to get its pane.
+2. Write the full text to a file in `hermes-replies/inbox/` of the research folder: exact wording, file and line, what he approved, what he did not, what is still open. The chat message stays short, because that session may compact at any time and the file survives.
+3. Read the pane first. Send only when it is `idle` or `done` and its input line is empty, so you never submit his half-typed text: `herdr agent prompt <pane> "<one paragraph, the file path, 'answer in one line that you have it', what not to do today>"`.
+4. `agent_prompt_stalled` can mean typed but not submitted. Read the pane: if your text sits in the input line, `herdr pane send-keys <pane> enter`. Never send the prompt again, or it arrives twice.
+5. Wait, read its answer, and only then tell him it is handed over.
+6. When he rules on an open point, edit that section of the file to DECIDED before you message the session, so the file never contradicts the message.
+
 ## Claude Code sending messages to Hermes
 
 Claude Code on this server reaches Hermes with `hermes -z`. A caller that wraps it in a time limit shorter than the work ends the client, Hermes stops the turn (`client_gone ... action=interrupt` in `logs/agent.log`), and a pipe such as `| cut` reports exit code 0 with no text.
