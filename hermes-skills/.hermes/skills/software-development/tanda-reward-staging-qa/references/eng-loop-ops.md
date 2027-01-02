@@ -25,6 +25,9 @@ Treat it as real.
 5. Test the rule against the offending command (must BLOCK) and against `grep`, `sed -n`, and running the gate with `> out.md` (must allow) before sealing the guard itself.
 6. Tell the founder who edited what, whether the change was kept, and what now blocks that route.
 
+## Setting a build order the founder names
+The warden starts queued cards by (`first` flag in `~/.hermes/state/aimpoint-warden.json` `queued[KEY]`, then priority high-first, then oldest `createdAt`). Card priority accepts only 0-3, so a long order cannot be encoded in priority alone: give the next card `first: True` (edit the JSON under `fcntl.flock` on `~/.hermes/state/aimpoint-warden.lock`, temp file + `os.replace`), remove stale `first` flags from the others, and spread the rest over 3/2/1 so ties fall the right way by age. Cards already held in a slot keep running; the order only decides the next start. Card comments are not readable through the API (GET `/comments` is 405): read a card's recent history in `aimpoint-warden.log`, `sessions/merge-loop.log` and the PR's review threads.
+
 ## Board hygiene the loop does not cover
 - Juno follow-ups started by `tan-start-card.py` often sit in Blocked with no blocker. Read the card: a test-provable one goes to Ready or Todo (device items belong in the handoff, never a block). The warden starts a Vale-owned Ready card (no waitingOn) into a free slot (Todo + wake); before 22 Dec nothing consumed Ready and cards sat there 15-22 h.
 - `tan-start-card.py` never copies a card: it assigns the original to Vale with its creator's key (copy only if that key gets 403). Old twins (Juno original in Backlog + Hermes copy) are cancelled pointing at the copy that carries the work.
